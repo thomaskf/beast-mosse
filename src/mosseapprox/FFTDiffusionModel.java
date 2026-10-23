@@ -359,6 +359,44 @@ public class FFTDiffusionModel {
         return new SubstitutionModel.Result(rGrid, fCurve, meanNCurve, varNCurve);
     }
 
+    /**
+     * Per-branch solve with an arbitrary terminal condition over the r-grid:
+     * a delta at the child r-bin for internal branches, or the tip F_T(r) for
+     * tip branches. [tau0, tau1] are ages, so E, c and c2 are evaluated at the
+     * true position of the branch in the tree. Returns {F, E[N]} indexed by
+     * the ANCESTRAL r-bin; E[N] is NaN where F underflows.
+     */
+    public static double[][] solveBranchFM(
+            double phi0, double sigma0Sq, DoubleUnaryOperator lam, double mu, double alpha,
+            double tau0, double tau1, double[] rGrid, int Nt, double[] fTerminal) {
+
+        int Nr = rGrid.length;
+        double dr = rGrid[1] - rGrid[0];
+        double dtau = (tau1 - tau0) / Nt;
+
+        double[] kernel = gaussianKernel(dr, -phi0 * dtau, sigma0Sq * dtau);
+        KernelSpectrum ks = makeKernelSpectrum(kernel, Nr);
+
+        double[] f = fTerminal.clone();
+        double[] mz = new double[Nr];
+        for (int j = 0; j < Nt; j++) {
+            double tauO = tau0 + j * dtau, tauN = tau0 + (j + 1) * dtau;
+            double[] fNew = step(f, tauO, tauN, null, null, dtau, ks, rGrid, lam, mu);
+            double[] srcO = new double[Nr], srcN = new double[Nr];
+            for (int i = 0; i < Nr; i++) {
+                srcO[i] = SubstitutionModel.c2Func(rGrid[i], tauO, lam, mu, alpha) * f[i];
+                srcN[i] = SubstitutionModel.c2Func(rGrid[i], tauN, lam, mu, alpha) * fNew[i];
+            }
+            mz = step(mz, tauO, tauN, srcO, srcN, dtau, ks, rGrid, lam, mu);
+            f = fNew;
+        }
+        double[] meanN = new double[Nr];
+        for (int i = 0; i < Nr; i++) {
+            meanN[i] = (f[i] > 1e-290) ? mz[i] / f[i] : Double.NaN;
+        }
+        return new double[][]{f, meanN};
+    }
+
     // ---------------------------------------------------------------
     // Demo: compares against SubstitutionModel's Crank-Nicolson solver on
     // the same constant-drift problem, matching fft_diffusion.py's __main__.
