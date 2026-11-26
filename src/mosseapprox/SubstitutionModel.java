@@ -98,6 +98,7 @@ public class SubstitutionModel {
     /** logScale=true: r is log-rate, so the substitution intensity uses exp(r). */
     static double c2Func(double r, double tau, DoubleUnaryOperator lam, double mu, double alpha, boolean logScale) {
         double subRate = logScale ? Math.exp(r) : r;
+        if (alpha == 0.0) return subRate;
         return subRate + 2 * alpha * lam.applyAsDouble(r) * eFunc(r, tau, lam, mu);
     }
 
