@@ -295,6 +295,16 @@ public class FFTDiffusionModel {
             double phi0, double sigma0Sq, DoubleUnaryOperator lam,
             double mu, double alpha, double tTotal,
             double rMin, double rMax, int Nr, int Nt, DoubleUnaryOperator fT) {
+        return solveFMeanNVarNFFT(phi0, sigma0Sq, lam, mu, alpha, tTotal,
+                rMin, rMax, Nr, Nt, fT, false);
+    }
+
+    /** logScale=true: the r-grid is log-rate, so c2 uses exp(r). */
+    public static SubstitutionModel.Result solveFMeanNVarNFFT(
+            double phi0, double sigma0Sq, DoubleUnaryOperator lam,
+            double mu, double alpha, double tTotal,
+            double rMin, double rMax, int Nr, int Nt, DoubleUnaryOperator fT,
+            boolean logScale) {
 
         double[] rGrid = new double[Nr];
         double dr = (rMax - rMin) / (Nr - 1);
@@ -327,8 +337,8 @@ public class FFTDiffusionModel {
             double tauO = tauGrid[j], tauN = tauGrid[j + 1];
             double[] srcO = new double[Nr], srcN = new double[Nr];
             for (int i = 0; i < Nr; i++) {
-                srcO[i] = SubstitutionModel.c2Func(rGrid[i], tauO, lam, mu, alpha) * fArr[j][i];
-                srcN[i] = SubstitutionModel.c2Func(rGrid[i], tauN, lam, mu, alpha) * fArr[j + 1][i];
+                srcO[i] = SubstitutionModel.c2Func(rGrid[i], tauO, lam, mu, alpha, logScale) * fArr[j][i];
+                srcN[i] = SubstitutionModel.c2Func(rGrid[i], tauN, lam, mu, alpha, logScale) * fArr[j + 1][i];
             }
             mz1[j + 1] = step(mz1[j], tauO, tauN, srcO, srcN, dtau, ks, rGrid, lam, mu);
         }
@@ -339,8 +349,8 @@ public class FFTDiffusionModel {
             double tauO = tauGrid[j], tauN = tauGrid[j + 1];
             double[] srcO = new double[Nr], srcN = new double[Nr];
             for (int i = 0; i < Nr; i++) {
-                srcO[i] = 2 * SubstitutionModel.c2Func(rGrid[i], tauO, lam, mu, alpha) * mz1[j][i];
-                srcN[i] = 2 * SubstitutionModel.c2Func(rGrid[i], tauN, lam, mu, alpha) * mz1[j + 1][i];
+                srcO[i] = 2 * SubstitutionModel.c2Func(rGrid[i], tauO, lam, mu, alpha, logScale) * mz1[j][i];
+                srcN[i] = 2 * SubstitutionModel.c2Func(rGrid[i], tauN, lam, mu, alpha, logScale) * mz1[j + 1][i];
             }
             mz2[j + 1] = step(mz2[j], tauO, tauN, srcO, srcN, dtau, ks, rGrid, lam, mu);
         }
@@ -368,7 +378,8 @@ public class FFTDiffusionModel {
      */
     public static double[][] solveBranchFM(
             double phi0, double sigma0Sq, DoubleUnaryOperator lam, double mu, double alpha,
-            double tau0, double tau1, double[] rGrid, int Nt, double[] fTerminal) {
+            double tau0, double tau1, double[] rGrid, int Nt, double[] fTerminal,
+            boolean logScale) {
 
         int Nr = rGrid.length;
         double dr = rGrid[1] - rGrid[0];
@@ -384,8 +395,8 @@ public class FFTDiffusionModel {
             double[] fNew = step(f, tauO, tauN, null, null, dtau, ks, rGrid, lam, mu);
             double[] srcO = new double[Nr], srcN = new double[Nr];
             for (int i = 0; i < Nr; i++) {
-                srcO[i] = SubstitutionModel.c2Func(rGrid[i], tauO, lam, mu, alpha) * f[i];
-                srcN[i] = SubstitutionModel.c2Func(rGrid[i], tauN, lam, mu, alpha) * fNew[i];
+                srcO[i] = SubstitutionModel.c2Func(rGrid[i], tauO, lam, mu, alpha, logScale) * f[i];
+                srcN[i] = SubstitutionModel.c2Func(rGrid[i], tauN, lam, mu, alpha, logScale) * fNew[i];
             }
             mz = step(mz, tauO, tauN, srcO, srcN, dtau, ks, rGrid, lam, mu);
             f = fNew;
