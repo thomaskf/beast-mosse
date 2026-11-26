@@ -1,9 +1,12 @@
 package mosse;
 
+import mosseapprox.FFTDiffusionModel;
 import mosseapprox.RbarProvider;
 import mosseapprox.SubstitutionModel;
 import beast.base.core.Description;
+import beast.base.core.Input;
 import beast.base.evolution.tree.Node;
+import beast.base.inference.parameter.IntegerParameter;
 import java.util.function.DoubleUnaryOperator;
 import java.util.function.DoubleBinaryOperator;
 import java.util.concurrent.ForkJoinPool;
@@ -16,11 +19,31 @@ import java.util.concurrent.RecursiveTask;
 @Description("MoSSE process-only likelihood (method A): flat-pass Mosse_like(t|M), exposes E[N]/t.")
 public class MosseProcessLikelihood extends MosseTreeLikelihood implements RbarProvider {
 
+    final public Input<IntegerParameter> binsInput = new Input<>("bins",
+            "sampled rate bin per internal node; omit for the density-weighted collapse",
+            Input.Validate.OPTIONAL);
+
     protected double[] enBar; // per node: E[N_b]/t_b (rate*t = E[N_b])
+    protected IntegerParameter bins;
+    private int nLeaves;
+
+    // internal node Nr is in [nLeaves, 2*nLeaves-2] for any topology
+    private int binOf(Node node) {
+        return bins.getValue(node.getNr() - nLeaves);
+    }
 
     @Override
     public void initAndValidate() {
         super.initAndValidate();
+        bins = binsInput.get();
+        nLeaves = tree.getLeafNodeCount();
+        if (bins != null) {
+            int m = nLeaves - 1, nE = treeModel.numEntries_l;
+            if (bins.getDimension() != m)
+                throw new IllegalArgumentException("bins dimension " + bins.getDimension()
+                        + " but the tree has " + m + " internal nodes");
+            bins.setBounds(0, nE - 1);
+        }
         // run the flat pass on the same pool as the E[N] downpass (per-worker native plans)
         if (EN_POOL.getParallelism() > 1) {
             pool = EN_POOL;
@@ -109,7 +132,27 @@ public class MosseProcessLikelihood extends MosseTreeLikelihood implements RbarP
         DoubleBinaryOperator phi = (r, tau) -> treeModel.drift;
         DoubleBinaryOperator sig2 = (r, tau) -> treeModel.diffusion;
         DoubleUnaryOperator lam = r -> { double[] o = new double[1]; lambdaFunc.getY(new double[]{Math.exp(r)}, o); return o[0]; };
+        // the FFT kernel sd sqrt(diffusion*dtau) must cover a grid cell
         int Nt = Math.max(8, (int) Math.ceil(t / deltaT));
+        int ntMax = (int) Math.floor(t * treeModel.diffusion / (dx_l * dx_l));
+        if (ntMax >= 8) Nt = Math.min(Nt, ntMax);
+
+        if (bins != null) {
+            // delta at the child's sampled bin, read at the parent's; a tip keeps F_T
+            double[] term = F;
+            if (!node.isLeaf()) {
+                term = new double[nE];
+                term[binOf(node)] = 1.0;
+            }
+            double[][] out = FFTDiffusionModel.solveBranchFM(
+                    treeModel.drift, treeModel.diffusion, lam, mus_l[0], 0.0,
+                    node.getHeight(), node.getParent().getHeight(), xg, Nt, term, logScale);
+            enBar[node.getNr()] = out[1][binOf(node.getParent())] / t;
+            double[] upBin = out[0].clone();
+            normalise(upBin);
+            return upBin;
+        }
+
         SubstitutionModel.Result res = SubstitutionModel.solveFMeanNVarN(
                 phi, sig2, lam, mus_l[0], 0.0, t, xg[0], xg[nE - 1], nE, Nt, fTfun, logScale);
 
