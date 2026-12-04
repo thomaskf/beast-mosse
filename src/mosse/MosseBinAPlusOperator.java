@@ -1,5 +1,8 @@
 package mosse;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import beast.base.core.Description;
 import beast.base.core.Input;
 import beast.base.evolution.tree.Node;
@@ -37,17 +40,33 @@ public class MosseBinAPlusOperator extends Operator {
         nLeaves = tree.getLeafNodeCount();
     }
 
+    // x plus every descendant reachable through degenerate edges, which share x's bin
+    private void group(Node x, List<Node> out) {
+        out.add(x);
+        for (int k = 0; k < x.getChildCount(); k++) {
+            Node c = x.getChild(k);
+            if (!c.isLeaf() && lik.degenerateEdge(c)) group(c, out);
+        }
+    }
+
     @Override
     public double proposal() {
         totalProposals++;
         Node x = tree.getNode(nLeaves + Randomizer.nextInt(nLeaves - 1)); // an internal node
-        double[] w = lik.aPlusWeights(x);
+        // move the group from its head, so the same group is always proposed the same way
+        while (!x.isRoot() && lik.degenerateEdge(x)) x = x.getParent();
+        List<Node> grp = new ArrayList<>();
+        group(x, grp);
+        // the snap offsets are assumed zero, which holds whenever drift * t is under half a
+        // cell; decline rather than guess if a group edge ever shifts the bin
+        for (Node g : grp) if (g != x && lik.snapOffset(g) != 0) return Double.NEGATIVE_INFINITY;
+
+        double[] w = lik.aPlusWeights(x, grp);
         if (w == null) { // caches cold: no valid q, so make no move
             coldProposals++;
             return Double.NEGATIVE_INFINITY;
         }
-        int dim = x.getNr() - nLeaves;
-        int oldBin = bins.getValue(dim);
+        int oldBin = bins.getValue(x.getNr() - nLeaves);
         double s = 0.0;
         for (double v : w) s += v;
         if (!(s > 0.0)) return Double.NEGATIVE_INFINITY;
@@ -61,7 +80,7 @@ public class MosseBinAPlusOperator extends Operator {
         if (newBin == oldBin) return Double.NEGATIVE_INFINITY; // no-op, nothing to accept
         if (!(w[oldBin] > 0.0)) return Double.NEGATIVE_INFINITY; // reverse move impossible
 
-        bins.setValue(dim, newBin);
+        for (Node g : grp) bins.setValue(g.getNr() - nLeaves, newBin);
         return Math.log(w[oldBin]) - Math.log(w[newBin]); // the normaliser cancels
     }
 
