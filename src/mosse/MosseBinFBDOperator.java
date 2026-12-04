@@ -11,13 +11,11 @@ import beast.base.inference.Operator;
 import beast.base.inference.parameter.IntegerParameter;
 import beast.base.util.Randomizer;
 
-// FBD block move (doc 261126 section 6.2): pick a clade root x, keep its bin, and resample every
-// internal descendant jointly from the pure-diffusion reference measure
-//   Q(block) ~ prod_internal-edges pDiff_e * prod_tip-edges F_T,e * prod_nodes lambda,
-// sampled exactly by a backward message pass in reverse preorder then a forward sample in
-// preorder. No PDE solve: pDiff is tabulated and the tip curves are cached.
-// Q is built only from pDiff, lambda, the tip curves and b_x, none of which this move changes,
-// so the same tables score both directions and the Hastings ratio is log Q(old) - log Q(new).
+// FBD block move (section 6.2): keep the clade root's bin and resample every internal
+// descendant jointly from Q ~ prod pDiff_e * prod F_T,e * prod lambda, sampled exactly by a
+// backward message pass then a forward sample. No PDE solve.
+// Q is built only from quantities this move leaves unchanged, so the same tables score both
+// directions and the Hastings ratio is log Q(old) - log Q(new).
 @Description("FBD clade rate-bin proposal for the binned MoSSE scheme.")
 public class MosseBinFBDOperator extends Operator {
 
@@ -79,8 +77,8 @@ public class MosseBinFBDOperator extends Operator {
         for (int i = 0; i < pos.length; i++) pos[i] = -1;
         for (int bi = 0; bi < nb; bi++) pos[block.get(bi).getNr()] = bi;
 
-        // backward pass. Scaling w to max 1 cancels out of every sampling probability, so it
-        // is free, and it is what keeps a six-deep product off the underflow floor.
+        // backward pass; scaling w cancels out of every sampling probability and keeps a
+        // six-deep product off the underflow floor
         double[][] w = new double[nb][], psi = new double[nb][];
         for (int bi = nb - 1; bi >= 0; bi--) {
             Node n = block.get(bi);

@@ -367,9 +367,8 @@ public class MosseProcessLikelihood extends MosseTreeLikelihood implements RbarP
     // sd sqrt(sigma2*t), unnormalised (the proposal normaliser cancels in the ratio).
     // Doc 261126 section 6.3 rule for a branch too short to resolve one grid cell: the whole
     // row underflows, and the t -> 0 limit is a point mass, so snap to the nearest bin.
-    // On a uniform grid the kernel depends only on the bin offset, so one band serves every
-    // row. kern[0] holds the offset of the band centre; kern[1] is the band, or null when the
-    // row underflows and the point-mass limit applies.
+    // the kernel depends only on the bin offset, so one band serves every row;
+    // a null band means the point-mass limit
     private double[][] pDiffKernel(double t) {
         double sd = Math.sqrt(Math.max(1e-300, treeModel.diffusion * t));
         double shift = treeModel.drift * t;
@@ -382,36 +381,32 @@ public class MosseProcessLikelihood extends MosseTreeLikelihood implements RbarP
             if (k[d + half] > max) max = k[d + half];
         }
         double[] meta = new double[]{half, Math.round(shift / dx_l)};
-        // a null band means the point-mass limit: either the row underflowed outright, or the
-        // spread is under dx/8, where every neighbour carries less than 1e-13 of the mass
         boolean pointMass = !(max > 0.0) || sd < dx_l / 8.0;
         return pointMass ? new double[][]{meta, null} : new double[][]{meta, k};
     }
 
-    // doc 261126 section 6.3: over such an edge the rate cannot move by a whole bin, so parent
-    // and child are one sampled unit rather than two nodes the operators can move apart.
+    // section 6.3: the rate cannot move a whole bin over such an edge, so parent
+    // and child are one sampled unit
     public boolean degenerateEdge(Node n) {
         if (n.isRoot()) return false;
         double t = n.getParent().getHeight() - n.getHeight();
         return Math.sqrt(Math.max(0.0, treeModel.diffusion * t)) < dx_l / 8.0;
     }
 
-    // bin offset the child of a degenerate edge is snapped to, relative to the parent's
+    // bin offset of a degenerate edge's child relative to its parent
     public int snapOffset(Node n) {
         double t = n.getParent().getHeight() - n.getHeight();
         return (int) Math.round(treeModel.drift * t / dx_l);
     }
 
-    // pDiff_e(parentBin -> j): the pure-diffusion reference transition, mean r_p + phi*t and
-    // sd sqrt(sigma2*t), unnormalised (the proposal normaliser cancels in the ratio) and
-    // truncated to the same band pDiffApply uses, so the two agree exactly.
+    // pDiff_e(parentBin -> j), unnormalised, on the same band pDiffApply uses
     public double[] pDiff(int parentBin, double t) {
         int nE = treeModel.numEntries_l;
         double[][] kk = pDiffKernel(t);
         int half = (int) kk[0][0];
         double[] k = kk[1];
         double[] p = new double[nE];
-        if (k == null) { // doc 261126 section 6.3: too short to resolve a cell, so a point mass
+        if (k == null) { // section 6.3: too short to resolve a cell
             int j = parentBin + (int) kk[0][1];
             if (j >= 0 && j < nE) p[j] = 1.0;
             return p;
@@ -421,7 +416,7 @@ public class MosseProcessLikelihood extends MosseTreeLikelihood implements RbarP
         return p;
     }
 
-    // psi(i) = sum_j pDiff(i -> j) * w(j), the FBD backward message step (doc section 6.2)
+    // psi(i) = sum_j pDiff(i -> j) * w(j): the FBD backward message step (section 6.2)
     public double[] pDiffApply(double[] w, double t) {
         int nE = treeModel.numEntries_l;
         double[][] kk = pDiffKernel(t);
@@ -451,10 +446,8 @@ public class MosseProcessLikelihood extends MosseTreeLikelihood implements RbarP
 
     public int binOfNode(Node node) { return binOf(node); }
 
-    // A+ proposal weights for the group headed by internal node x (doc 261126 sections 6.1
-    // and 6.3). The group is x plus every descendant reachable through a degenerate edge: those
-    // nodes share x's bin, so they move with it or not at all. Returns null when a required
-    // edge factor is not cached, so the operator can decline rather than guess.
+    // A+ weights for the group headed by x (sections 6.1, 6.3): the group shares one bin.
+    // Null when an edge factor is not cached, so the operator can decline rather than guess.
     public double[] aPlusWeights(Node x, List<Node> group) {
         if (x.isLeaf() || cached_x_l == null || lambdas_l == null) return null;
         int nE = treeModel.numEntries_l;
@@ -469,8 +462,7 @@ public class MosseProcessLikelihood extends MosseTreeLikelihood implements RbarP
         for (Node g : group) {
             for (int k = 0; k < g.getChildCount(); k++) {
                 Node ch = g.getChild(k);
-                // a degenerate child is in the group: its edge factor is a near-constant delta
-                // and is left out, which costs acceptance only, never correctness
+                // in the group: a near-constant delta, left out at no cost but acceptance
                 if (!ch.isLeaf() && degenerateEdge(ch)) continue;
                 double[] f = cachedEdgeFactor(ch, ch.isLeaf() ? -1 : binOf(ch));
                 if (f == null) return null;

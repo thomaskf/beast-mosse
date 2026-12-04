@@ -40,7 +40,7 @@ public class MosseBinAPlusOperator extends Operator {
         nLeaves = tree.getLeafNodeCount();
     }
 
-    // x plus every descendant reachable through degenerate edges, which share x's bin
+    // x plus the descendants reachable through degenerate edges, which share x's bin
     private void group(Node x, List<Node> out) {
         out.add(x);
         for (int k = 0; k < x.getChildCount(); k++) {
@@ -53,12 +53,10 @@ public class MosseBinAPlusOperator extends Operator {
     public double proposal() {
         totalProposals++;
         Node x = tree.getNode(nLeaves + Randomizer.nextInt(nLeaves - 1)); // an internal node
-        // move the group from its head, so the same group is always proposed the same way
-        while (!x.isRoot() && lik.degenerateEdge(x)) x = x.getParent();
+        while (!x.isRoot() && lik.degenerateEdge(x)) x = x.getParent(); // move from the head
         List<Node> grp = new ArrayList<>();
         group(x, grp);
-        // the snap offsets are assumed zero, which holds whenever drift * t is under half a
-        // cell; decline rather than guess if a group edge ever shifts the bin
+        // one shared bin assumes a zero snap offset; decline rather than guess otherwise
         for (Node g : grp) if (g != x && lik.snapOffset(g) != 0) return Double.NEGATIVE_INFINITY;
 
         double[] w = lik.aPlusWeights(x, grp);
