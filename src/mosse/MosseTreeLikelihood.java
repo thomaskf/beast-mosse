@@ -72,6 +72,11 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 			"\"mixed\" (tc-based split between high and low), or \"high\" (entire tree uses high resolution).",
 			"low");
 
+	// grid half-width = gridMargin * betamax * max per-leaf sum |trait|; 1.0 is the
+	// bare tip-mean bound, so >1 buys headroom for epsilon and the diffusion spread
+	final public Input<Double> gridMarginInput = new Input<>("gridMargin",
+			"Safety factor on the computed FFT grid half-width", 2.0);
+
 	// root options
 	final public int ROOT_FLAT = 1;
 	final public int ROOT_OBS = 2;
@@ -409,17 +414,17 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 		double traitmax = Collections.max(traitList).doubleValue();
 		traitmin_global = traitmin;
 		traitmax_global = traitmax;
-		double w = 5.0;
-		double betamin = -3.0; // lower bound of beta
+		// worst-case |sum beta_i * trait_i| over leaves at the code's own beta bound
 		double betamax = 3.0; // upper bound of beta
-		double rminmin = x0 - w/2 * betamin * traitmax + (w/2+1) * betamin * traitmin;
-		double rminmax = x0 - w/2 * betamax * traitmax + (w/2+1) * betamax * traitmin;
-		double rmaxmin = x0 + (w/2+1) * betamin * traitmax - w/2 * betamin * traitmin;
-		double rmaxmax = x0 + (w/2+1) * betamax * traitmax - w/2 * betamax * traitmin;
-		List<Double> x_array = new ArrayList<>();
-		x_array.add(rminmin); x_array.add(rminmax); x_array.add(rmaxmin); x_array.add(rmaxmax);
-		rmin = Collections.min(x_array).doubleValue();
-		rmax = Collections.max(x_array).doubleValue();
+		double maxAbsTrait = 0.0;
+		for (int i = 0; i < leaves.size(); i++) {
+			double sumAbs = 0.0;
+			for (double value : getTraits(leaves.get(i))) sumAbs += Math.abs(value);
+			if (sumAbs > maxAbsTrait) maxAbsTrait = sumAbs;
+		}
+		double halfWidth = gridMarginInput.get() * betamax * maxAbsTrait;
+		rmin = x0 - halfWidth;
+		rmax = x0 + halfWidth;
 		dx_h = (rmax-rmin) / (nx * resolution);
 		
 		int num_dec_pl = 5;
@@ -1570,15 +1575,18 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 			maxEffect += Math.max(b * traitmax_global, b * traitmin_global);
 			minEffect += Math.min(b * traitmax_global, b * traitmin_global);
 		}
-		// require 3-sigma coverage within the grid
-		if (substV + maxEffect + 3.0 * epsilonV > rmax) {
-			if (warnGuard("gridHi")) System.err.println("paramsOutOfRange: tip rate distribution above grid: subst+maxEffect+3*epsilon="
-				+ (substV + maxEffect + 3.0 * epsilonV) + " > rmax=" + rmax);
+		// require 3-sigma coverage within the grid, including the diffusion spread
+		// accumulated from the tips to the root: sd = sqrt(diffusion * rootHeight)
+		double spread = 3.0 * epsilonV
+				+ 3.0 * Math.sqrt(Math.max(0.0, treeModel.diffusion) * tree.getRoot().getHeight());
+		if (substV + maxEffect + spread > rmax) {
+			if (warnGuard("gridHi")) System.err.println("paramsOutOfRange: tip rate distribution above grid: subst+maxEffect+spread="
+				+ (substV + maxEffect + spread) + " > rmax=" + rmax);
 			return true;
 		}
-		if (substV + minEffect - 3.0 * epsilonV < rmin) {
-			if (warnGuard("gridLo")) System.err.println("paramsOutOfRange: tip rate distribution below grid: subst+minEffect-3*epsilon="
-				+ (substV + minEffect - 3.0 * epsilonV) + " < rmin=" + rmin);
+		if (substV + minEffect - spread < rmin) {
+			if (warnGuard("gridLo")) System.err.println("paramsOutOfRange: tip rate distribution below grid: subst+minEffect-spread="
+				+ (substV + minEffect - spread) + " < rmin=" + rmin);
 			return true;
 		}
 
