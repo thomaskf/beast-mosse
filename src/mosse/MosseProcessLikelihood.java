@@ -362,6 +362,46 @@ public class MosseProcessLikelihood extends MosseTreeLikelihood implements RbarP
         return (denom > 0.0) ? Math.log(denom) : Double.NaN;
     }
 
+    // pDiff_e(parentBin -> i): the pure-diffusion reference transition, mean r_p + phi*t and
+    // sd sqrt(sigma2*t), unnormalised (the A+ normaliser cancels in the ratio)
+    private double[] pDiff(int parentBin, double t) {
+        int nE = treeModel.numEntries_l;
+        double mean = cached_x_l[parentBin] + treeModel.drift * t;
+        double sd = Math.sqrt(Math.max(1e-300, treeModel.diffusion * t));
+        double[] p = new double[nE];
+        for (int i = 0; i < nE; i++) {
+            double z = (cached_x_l[i] - mean) / sd;
+            p[i] = Math.exp(-0.5 * z * z);
+        }
+        return p;
+    }
+
+    // A+ proposal weights for internal node x (doc 261126 section 6.1). Returns null when any
+    // required edge factor is not cached, so the operator can decline rather than guess.
+    public double[] aPlusWeights(Node x) {
+        if (x.isLeaf() || cached_x_l == null || lambdas_l == null) return null;
+        int nE = treeModel.numEntries_l;
+        double[] w;
+        if (x.isRoot()) {
+            w = rootPrior();
+            if (w == null) return null;
+            w = w.clone();
+        } else {
+            w = pDiff(binOf(x.getParent()), x.getParent().getHeight() - x.getHeight());
+        }
+        for (int k = 0; k < x.getChildCount(); k++) {
+            Node ch = x.getChild(k);
+            double[] f = cachedEdgeFactor(ch, ch.isLeaf() ? -1 : binOf(ch));
+            if (f == null) return null;
+            for (int i = 0; i < nE; i++) w[i] *= f[i];
+        }
+        for (int i = 0; i < nE; i++) {
+            w[i] *= lambdas_l[i];
+            if (!(w[i] > 0.0) || !Double.isFinite(w[i])) w[i] = 0.0;
+        }
+        return w;
+    }
+
     // the cached RAW parent-end curve for this node's own edge: f[i] = pTrue_e(b_c | i).
     // Null when the edge is not cached, so callers must fall back to a solve.
     public double[] cachedEdgeFactor(Node node, int childBin) {
