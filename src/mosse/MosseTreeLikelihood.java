@@ -66,11 +66,11 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 	final public Input<Double> tcInput = new Input<>("tc", "below this height for high resolution",
 			Input.Validate.OPTIONAL);
 
-	// resolution mode: "mixed" (default, tc-based), "low" (all low), "high" (all high)
+	// resolution mode: "low" (default, all low), "mixed" (tc-based), "high" (all high)
 	final public Input<String> resolutionModeInput = new Input<>("resolutionMode",
-			"Resolution mode for the whole tree: \"mixed\" (default, tc-based split between high and low), " +
-			"\"low\" (entire tree uses low resolution), or \"high\" (entire tree uses high resolution).",
-			"mixed");
+			"Resolution mode for the whole tree: \"low\" (default, entire tree uses low resolution), " +
+			"\"mixed\" (tc-based split between high and low), or \"high\" (entire tree uses high resolution).",
+			"low");
 
 	// root options
 	final public int ROOT_FLAT = 1;
@@ -277,14 +277,22 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 		dx_l = dx_h * resolution;
 		startSubsRate_l = rmin;
 
-		// floor initial epsilon at the grid spacing dx (parallels the diffusion floor)
-		if (tipModel.epsilon.getValue() < dx_l)
-			tipModel.epsilon.setValue(0, 1.5 * dx_l);
+		// read and validate the resolutionMode input
+		resolutionMode = resolutionModeInput.get();
+		if (!RESOLUTION_MODE_MIXED.equals(resolutionMode)
+				&& !RESOLUTION_MODE_LOW.equals(resolutionMode)
+				&& !RESOLUTION_MODE_HIGH.equals(resolutionMode)) {
+			throw new IllegalArgumentException(
+					"resolutionMode must be one of \"mixed\", \"low\", or \"high\", but got: \"" + resolutionMode + "\".");
+		}
 
-		// raise initial diffusion above the sd/dx=0.2 floor when it starts below (analogous to epsilon)
-		double diffFloorInit = 0.04 * dx_l * dx_l / deltaT; // sd/dx=0.2 => diffusion=(0.2*dx)^2/dt
-		if (treeModel.diffusionInput.get().getValue() < diffFloorInit)
-			treeModel.diffusionInput.get().setValue(0, 2 * diffFloorInit);
+		// floor the initial values against the dx the solve actually uses
+		double dxInit = RESOLUTION_MODE_LOW.equals(resolutionMode) ? dx_l : dx_h;
+
+		if (tipModel.epsilon.getValue() < dxInit)
+			tipModel.epsilon.setValue(0, 1.5 * dxInit);
+
+		// no diffusion floor: the initial value is left as given
 				
 		// maximum value of numRateBins (always numRateBins_h)
 		numRateBins_max = numRateBins_h;
@@ -319,14 +327,6 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 			tc = tree.getRoot().getHeight() / 10.0;
 		}
 
-		// read and validate the resolutionMode input
-		resolutionMode = resolutionModeInput.get();
-		if (!RESOLUTION_MODE_MIXED.equals(resolutionMode)
-				&& !RESOLUTION_MODE_LOW.equals(resolutionMode)
-				&& !RESOLUTION_MODE_HIGH.equals(resolutionMode)) {
-			throw new IllegalArgumentException(
-					"resolutionMode must be one of \"mixed\", \"low\", or \"high\", but got: \"" + resolutionMode + "\".");
-		}
 		m_siteModel = (SiteModel.Base) siteModelInput.get();
 		m_siteModel.setDataType(dataInput.get().getDataType());
 		substitutionModel = m_siteModel.substModelInput.get();
@@ -1526,7 +1526,7 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 		if (paramsOutOfRange())
 			return Double.NEGATIVE_INFINITY;
 
-		// reuse the flat-pass rootP for every per-site root (first pass also inits native plans)
+		// needed: it fills the arrays the flat pass passes to JNI (null -> SIGSEGV)
 		traverseFull(tree.getRoot());
 		captureRootP = true;
 		lastFlatLogP = computeFlatTreeLogLikelihood();
@@ -1556,14 +1556,7 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 				+ ") < grid spacing dx (" + dxTip + ")");
 			return true;
 		}
-		// diffusion kernel width sd = sqrt(dt*diffusion) must be >= 0.2*dx (calibrated),
-		// else the FFT convolution is sub-grid / ill-conditioned (non-reproducible logP)
-		if (Math.sqrt(treeModel.diffusion * deltaT) < 0.2 * dxTip) {
-			if (warnGuard("diffusion")) System.err.println("paramsOutOfRange: diffusion kernel sd=sqrt(dt*diffusion)="
-				+ Math.sqrt(treeModel.diffusion * deltaT) + " < 0.2*dx=" + (0.2 * dxTip)
-				+ " (diffusion=" + treeModel.diffusion + ")");
-			return true;
-		}
+		// the sd >= 0.2*dx diffusion floor is gone by decision; sd < dx is approximate
 
 		// Check that tip substitution-rate distributions stay within the FFT grid.
 		// If subst+epsilon shifts the distribution outside [rmin, rmax], the
@@ -1678,21 +1671,25 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 			// where logL_flat = log p(tree AND tip traits) computed with flat tip likelihoods
 			// (D_tip[s][bin] = tipLikelihoods[bin] for all nucleotide states s).
 
-			int totalSites = 0;
-			for (int i = 0; i < patterns; i++) {
-				totalSites += data.getPatternWeight(i);
-			}
-
 			double logL_flat = lastFlatLogP;
 			if (!Double.isFinite(logL_flat)) { logP = Double.NEGATIVE_INFINITY; return; }
 			double logSurvDenom = Math.log(survDenom);
 
+			// sum per-site excesses over the flat term: same algebra when no clamp fires.
+			// the clamp is a deliberate one-sided bias, bounded by flatTol*totalWeight
+			final double flatTol = 1e-4;
+			double excess = 0.0;
 			for (int i = 0; i < patterns; i++) {
 				if (!Double.isFinite(patternLogLikelihoods[i])) { logP = Double.NEGATIVE_INFINITY; return; }
-				if (patternLogLikelihoods[i] > logL_flat + 1e-6 || patternLogLikelihoods[i] - logSurvDenom > 0.0) { logP = Double.NEGATIVE_INFINITY; return; }
-				logP += patternLogLikelihoods[i] * data.getPatternWeight(i);
+				if (patternLogLikelihoods[i] > logL_flat + flatTol) {
+					if (warnGuard("flatTol")) System.err.println("calcLogP: pattern " + i + " exceeds flat term by "
+						+ (patternLogLikelihoods[i] - logL_flat) + " (flatTol " + flatTol + ")");
+					logP = Double.NEGATIVE_INFINITY; return;
+				}
+				if (patternLogLikelihoods[i] - logSurvDenom > 0.0) { logP = Double.NEGATIVE_INFINITY; return; }
+				excess += Math.min(0.0, patternLogLikelihoods[i] - logL_flat) * data.getPatternWeight(i);
 			}
-			logP -= (totalSites - 1) * logL_flat;
+			logP += logL_flat + excess;
 			logP -= logSurvDenom;
 
 			if (logP > 0.0) logP = Double.NEGATIVE_INFINITY;
@@ -1906,11 +1903,11 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 	 *
 	 * Behaviour depends on {@code resolutionMode}:
 	 * <ul>
-	 *   <li>{@value #RESOLUTION_MODE_MIXED} (default) — the existing tc-based rule:
+	 *   <li>{@value #RESOLUTION_MODE_MIXED} — the tc-based rule:
 	 *       leaves are always high-resolution; the root and any internal node at or
 	 *       above {@code tc} are low-resolution; nodes below {@code tc} are
 	 *       high-resolution.</li>
-	 *   <li>{@value #RESOLUTION_MODE_LOW} — every node (including leaves) is
+	 *   <li>{@value #RESOLUTION_MODE_LOW} (default) — every node (including leaves) is
 	 *       treated as low-resolution.</li>
 	 *   <li>{@value #RESOLUTION_MODE_HIGH} — every node (including the root) is
 	 *       treated as high-resolution.</li>

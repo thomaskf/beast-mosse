@@ -377,9 +377,11 @@ JNIEXPORT void JNICALL Java_mosse_MosseDistribution_mosseFinalize(JNIEnv *env, j
   for (i = 0; i < obj->n_fft; i++) {
     fftw_destroy_plan(obj->fft[i]->plan_f);
     fftw_destroy_plan(obj->fft[i]->plan_b);
+    free(obj->fft[i]);          /* the plan struct itself, not just its plans */
   }
   free(obj->fft);
   free(obj->nd);
+  free(obj->xt);
 
   fftw_free(obj->x);
   fftw_free(obj->y);
@@ -405,6 +407,7 @@ JNIEXPORT void JNICALL Java_mosse_MosseDistribution_mosseFinalize(JNIEnv *env, j
 
   fftw_destroy_plan(obj->kernel->plan_f);
   fftw_destroy_plan(obj->kernel->plan_b);
+  free(obj->kernel);
 
   fftw_free(obj->kern_x);
   fftw_free(obj->kern_y);
@@ -443,9 +446,10 @@ void qf_setup_kern_mosse(mosse_fft *obj, double drift, double diffusion,
   }
 
   const int nx = obj->nx;
+  const int ny = obj->kernel->ny;
   int i;
-  double x, *kern_x = obj->kern_x, tot = 0, dx = obj->dx;
-  double mean, sd;
+  double dx = obj->dx;
+  double mean, sd, L, a, b;
 
   obj->nkl = nkl;
   obj->nkr = nkr;
@@ -454,23 +458,19 @@ void qf_setup_kern_mosse(mosse_fft *obj, double drift, double diffusion,
   obj->drift = drift;
   obj->diffusion = diffusion;
 
-  tot = 0;
   mean = -dt * drift;
   sd = sqrt(dt * diffusion);
 
-  for (i = 0, x = 0; i <= nkr; i++, x += dx)
-    tot += kern_x[i] = normal_cell_mass(x, dx, mean, sd);
-  for (i = nkr + 1; i < nx - nkl; i++)
-    kern_x[i] = 0;
-  for (i = nx - nkl, x = -nkl * dx; i < nx; i++, x += dx)
-    tot += kern_x[i] = normal_cell_mass(x, dx, mean, sd);    
-
-  for (i = 0; i <= nkr; i++)
-    kern_x[i] /= tot;
-  for (i = nx - nkl; i < nx; i++)
-    kern_x[i] /= tot;
-
-  fftw_execute(obj->kernel->plan_f);
+  /* Gaussian transform written directly, not binned in real space.
+   * Truncated at Nyquist, so it is a Gaussian only for sd/dx >~ 1. */
+  L = nx * dx;
+  a = 2.0 * M_PI * M_PI * sd * sd / (L * L);
+  b = 2.0 * M_PI * mean / L;
+  for (i = 0; i < ny; i++) {
+    double amp = exp(-a * i * i), phi = b * i;
+    obj->kern_y[i] = amp * cos(phi) - amp * sin(phi) * I;
+  }
+  /* no Nyquist override: c2r ignores the imaginary part of that bin. */
 
   /* Mark cache as valid for the inputs we just used. */
   obj->kern_valid     = 1;
