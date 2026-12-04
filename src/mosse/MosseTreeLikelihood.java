@@ -92,7 +92,7 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 	protected double[] sharedRootP = null;
 	protected boolean captureRootP = false;
 	// subclasses that also capture the root projection may opt in to the pooled flat pass
-	protected boolean poolFlatWithCapture = false;
+	protected boolean poolFlatWithCapture = true;
 	protected double lastFlatLogP = 0.0;
 	protected double survDenom = 1.0;
 
@@ -1526,8 +1526,8 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 		if (paramsOutOfRange())
 			return Double.NEGATIVE_INFINITY;
 
-		// needed: it fills the arrays the flat pass passes to JNI (null -> SIGSEGV)
-		traverseFull(tree.getRoot());
+		// grid + lambda/mu setup only: the flat pass builds its own leaf partials
+		prepareProcessGrid(tree.getRoot());
 		captureRootP = true;
 		lastFlatLogP = computeFlatTreeLogLikelihood();
 		captureRootP = false;

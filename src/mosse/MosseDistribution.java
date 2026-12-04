@@ -45,7 +45,7 @@ public class MosseDistribution extends TreeDistribution implements AutoCloseable
     final public Input<Integer> threadsInput =
             new Input<>("threads", "Number of threads for within-node parallelism", 1);
 	
-	final public int FLAG_FFTW3_DEFAULT = 0; // FFTW_MEASURE
+	final public int FLAG_FFTW3_DEFAULT = 64; // FFTW_ESTIMATE: deterministic plans
 
 	protected int resolution;
 	protected int nx;
