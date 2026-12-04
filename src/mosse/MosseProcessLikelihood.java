@@ -7,6 +7,7 @@ import beast.base.core.Description;
 import beast.base.core.Input;
 import beast.base.evolution.tree.Node;
 import beast.base.inference.parameter.IntegerParameter;
+import java.util.List;
 import java.util.function.DoubleUnaryOperator;
 import java.util.function.DoubleBinaryOperator;
 import java.util.concurrent.ForkJoinPool;
@@ -363,22 +364,98 @@ public class MosseProcessLikelihood extends MosseTreeLikelihood implements RbarP
     }
 
     // pDiff_e(parentBin -> i): the pure-diffusion reference transition, mean r_p + phi*t and
-    // sd sqrt(sigma2*t), unnormalised (the A+ normaliser cancels in the ratio)
-    private double[] pDiff(int parentBin, double t) {
-        int nE = treeModel.numEntries_l;
-        double mean = cached_x_l[parentBin] + treeModel.drift * t;
+    // sd sqrt(sigma2*t), unnormalised (the proposal normaliser cancels in the ratio).
+    // Doc 261126 section 6.3 rule for a branch too short to resolve one grid cell: the whole
+    // row underflows, and the t -> 0 limit is a point mass, so snap to the nearest bin.
+    // On a uniform grid the kernel depends only on the bin offset, so one band serves every
+    // row. kern[0] holds the offset of the band centre; kern[1] is the band, or null when the
+    // row underflows and the point-mass limit applies.
+    private double[][] pDiffKernel(double t) {
         double sd = Math.sqrt(Math.max(1e-300, treeModel.diffusion * t));
-        double[] p = new double[nE];
-        for (int i = 0; i < nE; i++) {
-            double z = (cached_x_l[i] - mean) / sd;
-            p[i] = Math.exp(-0.5 * z * z);
+        double shift = treeModel.drift * t;
+        int half = (int) Math.ceil((6.0 * sd + Math.abs(shift)) / dx_l) + 1;
+        double[] k = new double[2 * half + 1];
+        double max = 0.0;
+        for (int d = -half; d <= half; d++) {
+            double z = (d * dx_l - shift) / sd;
+            k[d + half] = Math.exp(-0.5 * z * z);
+            if (k[d + half] > max) max = k[d + half];
         }
+        double[] meta = new double[]{half, Math.round(shift / dx_l)};
+        // a null band means the point-mass limit: either the row underflowed outright, or the
+        // spread is under dx/8, where every neighbour carries less than 1e-13 of the mass
+        boolean pointMass = !(max > 0.0) || sd < dx_l / 8.0;
+        return pointMass ? new double[][]{meta, null} : new double[][]{meta, k};
+    }
+
+    // doc 261126 section 6.3: over such an edge the rate cannot move by a whole bin, so parent
+    // and child are one sampled unit rather than two nodes the operators can move apart.
+    public boolean degenerateEdge(Node n) {
+        if (n.isRoot()) return false;
+        double t = n.getParent().getHeight() - n.getHeight();
+        return Math.sqrt(Math.max(0.0, treeModel.diffusion * t)) < dx_l / 8.0;
+    }
+
+    // bin offset the child of a degenerate edge is snapped to, relative to the parent's
+    public int snapOffset(Node n) {
+        double t = n.getParent().getHeight() - n.getHeight();
+        return (int) Math.round(treeModel.drift * t / dx_l);
+    }
+
+    // pDiff_e(parentBin -> j): the pure-diffusion reference transition, mean r_p + phi*t and
+    // sd sqrt(sigma2*t), unnormalised (the proposal normaliser cancels in the ratio) and
+    // truncated to the same band pDiffApply uses, so the two agree exactly.
+    public double[] pDiff(int parentBin, double t) {
+        int nE = treeModel.numEntries_l;
+        double[][] kk = pDiffKernel(t);
+        int half = (int) kk[0][0];
+        double[] k = kk[1];
+        double[] p = new double[nE];
+        if (k == null) { // doc 261126 section 6.3: too short to resolve a cell, so a point mass
+            int j = parentBin + (int) kk[0][1];
+            if (j >= 0 && j < nE) p[j] = 1.0;
+            return p;
+        }
+        int lo = Math.max(0, parentBin - half), hi = Math.min(nE - 1, parentBin + half);
+        for (int j = lo; j <= hi; j++) p[j] = k[j - parentBin + half];
         return p;
     }
 
-    // A+ proposal weights for internal node x (doc 261126 section 6.1). Returns null when any
-    // required edge factor is not cached, so the operator can decline rather than guess.
-    public double[] aPlusWeights(Node x) {
+    // psi(i) = sum_j pDiff(i -> j) * w(j), the FBD backward message step (doc section 6.2)
+    public double[] pDiffApply(double[] w, double t) {
+        int nE = treeModel.numEntries_l;
+        double[][] kk = pDiffKernel(t);
+        int half = (int) kk[0][0];
+        double[] k = kk[1];
+        double[] psi = new double[nE];
+        if (k == null) {
+            int d0 = (int) kk[0][1];
+            for (int i = 0; i < nE; i++) {
+                int j = i + d0;
+                psi[i] = (j >= 0 && j < nE) ? w[j] : 0.0;
+            }
+            return psi;
+        }
+        for (int i = 0; i < nE; i++) {
+            double sum = 0.0;
+            int lo = Math.max(0, i - half), hi = Math.min(nE - 1, i + half);
+            for (int j = lo; j <= hi; j++) sum += k[j - i + half] * w[j];
+            psi[i] = sum;
+        }
+        return psi;
+    }
+
+    public int numBins() { return treeModel.numEntries_l; }
+
+    public double[] lambdaRow() { return lambdas_l; }
+
+    public int binOfNode(Node node) { return binOf(node); }
+
+    // A+ proposal weights for the group headed by internal node x (doc 261126 sections 6.1
+    // and 6.3). The group is x plus every descendant reachable through a degenerate edge: those
+    // nodes share x's bin, so they move with it or not at all. Returns null when a required
+    // edge factor is not cached, so the operator can decline rather than guess.
+    public double[] aPlusWeights(Node x, List<Node> group) {
         if (x.isLeaf() || cached_x_l == null || lambdas_l == null) return null;
         int nE = treeModel.numEntries_l;
         double[] w;
@@ -389,16 +466,19 @@ public class MosseProcessLikelihood extends MosseTreeLikelihood implements RbarP
         } else {
             w = pDiff(binOf(x.getParent()), x.getParent().getHeight() - x.getHeight());
         }
-        for (int k = 0; k < x.getChildCount(); k++) {
-            Node ch = x.getChild(k);
-            double[] f = cachedEdgeFactor(ch, ch.isLeaf() ? -1 : binOf(ch));
-            if (f == null) return null;
-            for (int i = 0; i < nE; i++) w[i] *= f[i];
+        for (Node g : group) {
+            for (int k = 0; k < g.getChildCount(); k++) {
+                Node ch = g.getChild(k);
+                // a degenerate child is in the group: its edge factor is a near-constant delta
+                // and is left out, which costs acceptance only, never correctness
+                if (!ch.isLeaf() && degenerateEdge(ch)) continue;
+                double[] f = cachedEdgeFactor(ch, ch.isLeaf() ? -1 : binOf(ch));
+                if (f == null) return null;
+                for (int i = 0; i < nE; i++) w[i] *= f[i];
+            }
+            for (int i = 0; i < nE; i++) w[i] *= lambdas_l[i];
         }
-        for (int i = 0; i < nE; i++) {
-            w[i] *= lambdas_l[i];
-            if (!(w[i] > 0.0) || !Double.isFinite(w[i])) w[i] = 0.0;
-        }
+        for (int i = 0; i < nE; i++) if (!(w[i] > 0.0) || !Double.isFinite(w[i])) w[i] = 0.0;
         return w;
     }
 
