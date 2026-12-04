@@ -95,6 +95,7 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 
 	protected int rootOption = 2; // default to ROOT_OBS
 	protected double[] sharedRootP = null;
+	protected double[] sharedRootE = null; // root E column, for the binned target's survival term
 	protected boolean captureRootP = false;
 	// subclasses that also capture the root projection may opt in to the pooled flat pass
 	protected boolean poolFlatWithCapture = true;
@@ -1417,6 +1418,13 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 				val += result[(j + 1) * nx + i] * rootI[j];
 			}
 			dProj[i] = val;
+		}
+
+		// the binned target needs the root survival column under its OWN root prior
+		if (captureRootP) {
+			double[] e = new double[numEntries];
+			System.arraycopy(result, 0, e, 0, numEntries);
+			sharedRootE = e;
 		}
 
 		// root.p is computed on the projected (scalar) d.root

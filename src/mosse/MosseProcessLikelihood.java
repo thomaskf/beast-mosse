@@ -26,6 +26,11 @@ public class MosseProcessLikelihood extends MosseTreeLikelihood implements RbarP
     final public Input<Integer> cacheColumnsInput = new Input<>("cacheColumns",
             "cached child-bin columns per branch; 0 disables the branch-curve cache", 8);
 
+    // rho(i) ~ N(subst, rootSd) on the log-rate grid. ROOT_OBS cannot serve as rho: it is
+    // dProj/sum(dProj), i.e. data-dependent, so it would not marginalise back.
+    final public Input<Double> rootSdInput = new Input<>("rootSd",
+            "sd of the root log-rate prior for the binned target", 1.0);
+
     protected double[] enBar; // per node: E[N_b]/t_b (rate*t = E[N_b])
     protected IntegerParameter bins;
     private int nLeaves;
@@ -185,7 +190,15 @@ public class MosseProcessLikelihood extends MosseTreeLikelihood implements RbarP
             enBar = new double[tree.getNodeCount()];
         refreshCaches();
         computeEN(tree.getRoot());                    // fill enBar via the moment downpass
-        for (double v : enBar) if (!Double.isFinite(v)) { logP = Double.NEGATIVE_INFINITY; break; }
+        for (double v : enBar) if (!Double.isFinite(v)) { logP = Double.NEGATIVE_INFINITY; return logP; }
+        if (bins != null) {
+            // the edge product replaces the marginalised flat-pass term; the flat pass is still
+            // run above because it supplies the root E column the survival term needs
+            double[] rho = rootPrior();
+            double t = (rho == null) ? Double.NaN : binTargetLogP(rho);
+            double d = (rho == null) ? Double.NaN : binSurvLogDenom(rho);
+            logP = (Double.isNaN(t) || Double.isNaN(d)) ? Double.NEGATIVE_INFINITY : t - d;
+        }
         return logP;
     }
 
@@ -291,6 +304,62 @@ public class MosseProcessLikelihood extends MosseTreeLikelihood implements RbarP
         double[] up = res.fCurve.clone();
         normalise(up);
         return up;
+    }
+
+    // rho over bins, normalised
+    private double[] rootPrior() {
+        int nE = treeModel.numEntries_l;
+        double mean = tipModel.meanSubstitution.getValue();
+        double sd = rootSdInput.get();
+        double[] p = new double[nE];
+        double s = 0.0;
+        for (int i = 0; i < nE; i++) {
+            double z = (cached_x_l[i] - mean) / sd;
+            p[i] = Math.exp(-0.5 * z * z);
+            s += p[i];
+        }
+        if (!(s > 0.0)) return null;
+        for (int i = 0; i < nE; i++) p[i] /= s;
+        return p;
+    }
+
+    // The factorised target of the augmented posterior (doc 261126 section 2.1):
+    //   rho(b_root) * prod_{non-root c} pTrue_e(b_c | b_parent) * prod_{internal x} lambda(b_x)
+    // This REPLACES the flat pass's marginalised process term; summing it over b reconstitutes
+    // that term, so adding the two would double count. The Gaussian branch-length factor is
+    // supplied separately by ApproxTreeLikelihood through the rbar clock.
+    private double binTargetLogP(double[] rho) {
+        Node root = tree.getRoot();
+        double rp = rho[binOf(root)];
+        if (!(rp > 0.0)) return Double.NEGATIVE_INFINITY;
+        double lp = Math.log(rp);
+        for (Node n : tree.getNodesAsArray()) {
+            if (!n.isRoot()) {
+                double[] f = cachedEdgeFactor(n, n.isLeaf() ? -1 : binOf(n));
+                if (f == null) return Double.NaN; // computeEN must have cached every edge
+                double v = f[binOf(n.getParent())];
+                if (!(v > 0.0)) return Double.NEGATIVE_INFINITY;
+                lp += Math.log(v);
+            }
+            if (!n.isLeaf()) {
+                double lam = lambdas_l[binOf(n)];
+                if (!(lam > 0.0)) return Double.NEGATIVE_INFINITY;
+                lp += Math.log(lam);
+            }
+        }
+        return lp;
+    }
+
+    // survival conditioning under rho rather than under ROOT_OBS
+    private double binSurvLogDenom(double[] rho) {
+        if (sharedRootE == null) return 0.0;
+        double denom = 0.0;
+        for (int i = 0; i < rho.length && i < sharedRootE.length; i++) {
+            double surv = 1.0 - sharedRootE[i];
+            if (surv <= 0.0) continue;
+            denom += rho[i] * lambdas_l[i] * surv * surv;
+        }
+        return (denom > 0.0) ? Math.log(denom) : Double.NaN;
     }
 
     // the cached RAW parent-end curve for this node's own edge: f[i] = pTrue_e(b_c | i).
