@@ -268,13 +268,14 @@ public class MosseProcessLikelihood extends MosseTreeLikelihood implements RbarP
                 double[][] out = FFTDiffusionModel.solveBranchFM(
                         treeModel.drift, treeModel.diffusion, lam, mus_l[0], 0.0,
                         node.getHeight(), node.getParent().getHeight(), xg, Nt, term, logScale);
-                upBin = out[0].clone();
-                normalise(upBin);
-                meanN = out[1];
+                upBin = out[0]; // RAW: f[i] is the edge factor pTrue_e(b_c | i), needed by
+                meanN = out[1]; // the target and the A+/FBD proposal weights, so do not scale it
                 cacheStore(node, key, upBin, meanN);
             }
             enBar[node.getNr()] = meanN[binOf(node.getParent())] / t;
-            return upBin; // callers only read it
+            double[] up = upBin.clone(); // the downpass wants it normalised; the cache keeps raw
+            normalise(up);
+            return up;
         }
 
         SubstitutionModel.Result res = SubstitutionModel.solveFMeanNVarN(
@@ -290,6 +291,13 @@ public class MosseProcessLikelihood extends MosseTreeLikelihood implements RbarP
         double[] up = res.fCurve.clone();
         normalise(up);
         return up;
+    }
+
+    // the cached RAW parent-end curve for this node's own edge: f[i] = pTrue_e(b_c | i).
+    // Null when the edge is not cached, so callers must fall back to a solve.
+    public double[] cachedEdgeFactor(Node node, int childBin) {
+        int s = cacheSlot(node, childBin);
+        return s < 0 ? null : colF[node.getNr()][s];
     }
 
     private static void normalise(double[] f) {
