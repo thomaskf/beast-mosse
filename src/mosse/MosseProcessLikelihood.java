@@ -23,9 +23,112 @@ public class MosseProcessLikelihood extends MosseTreeLikelihood implements RbarP
             "sampled rate bin per internal node; omit for the density-weighted collapse",
             Input.Validate.OPTIONAL);
 
+    final public Input<Integer> cacheColumnsInput = new Input<>("cacheColumns",
+            "cached child-bin columns per branch; 0 disables the branch-curve cache", 8);
+
     protected double[] enBar; // per node: E[N_b]/t_b (rate*t = E[N_b])
     protected IntegerParameter bins;
     private int nLeaves;
+
+    // Step 6 caches. Invalidation is by VALUE stamp, not by BEAST dirty flags: a stamp
+    // cannot go stale, and it keeps the cache warm across a rejected move's restore.
+    private double[][] tipF;      // per leaf: raw F_T
+    private long tipStamp;        // subst, beta, epsilon, grid
+    private long branchStamp;     // drift, diffusion, lambdas_l, mus_l, grid
+    private int[][] colBin;       // per node: cached child bins (-1 = tip terminal)
+    private double[][][] colF;    // per node, per slot: normalised parent-end curve
+    private double[][][] colEn;   // per node, per slot: meanN over parent bins
+    private double[] colH0, colH1; // per node: endpoint heights when cached
+    private int[] colNext;        // per node: next slot to overwrite
+    private int cacheCols;
+
+    private static long mix(long h, double v) {
+        return h * 1000003L + Double.doubleToLongBits(v);
+    }
+
+    private static long mix(long h, double[] v) {
+        for (double x : v) h = mix(h, x);
+        return h;
+    }
+
+    // everything solveBranchFM reads except the endpoint heights and the bin key
+    private long branchStampNow() {
+        long h = mix(17L, treeModel.drift);
+        h = mix(h, treeModel.diffusion);
+        h = mix(h, dx_l);
+        h = mix(h, startSubsRate_l);
+        h = mix(h, lambdas_l);
+        return mix(h, mus_l);
+    }
+
+    private long tipStampNow() {
+        long h = mix(17L, tipModel.meanSubstitution.getValue());
+        h = mix(h, tipModel.epsilon.getValue());
+        for (int i = 0; i < tipModel.beta.getDimension(); i++) h = mix(h, tipModel.beta.getValue(i));
+        h = mix(h, dx_l);
+        return mix(h, startSubsRate_l);
+    }
+
+    // drop what the current parameter values no longer justify
+    private void refreshCaches() {
+        int n = tree.getNodeCount();
+        if (tipF == null || tipF.length != n) {
+            tipF = new double[n][];
+            tipStamp = 0L;
+            branchStamp = 0L;
+        }
+        cacheCols = Math.max(0, cacheColumnsInput.get());
+        if (colBin == null || colBin.length != n) {
+            colBin = new int[n][];
+            colF = new double[n][][];
+            colEn = new double[n][][];
+            colH0 = new double[n];
+            colH1 = new double[n];
+            colNext = new int[n];
+            branchStamp = 0L;
+        }
+        long ts = tipStampNow();
+        if (ts != tipStamp) {
+            tipStamp = ts;
+            for (int i = 0; i < n; i++) tipF[i] = null;
+        }
+        long bs = branchStampNow();
+        if (bs != branchStamp) {
+            branchStamp = bs;
+            for (int i = 0; i < n; i++) colBin[i] = null;
+        }
+    }
+
+    // a branch is reusable only if neither endpoint has moved
+    private int cacheSlot(Node node, int key) {
+        int i = node.getNr();
+        if (cacheCols == 0 || colBin[i] == null) return -1;
+        if (colH0[i] != node.getHeight() || colH1[i] != node.getParent().getHeight()) {
+            colBin[i] = null;
+            return -1;
+        }
+        for (int s = 0; s < colBin[i].length; s++) if (colBin[i][s] == key) return s;
+        return -1;
+    }
+
+    private void cacheStore(Node node, int key, double[] f, double[] en) {
+        int i = node.getNr();
+        if (cacheCols == 0) return;
+        if (colBin[i] == null) {
+            colBin[i] = new int[cacheCols];
+            for (int s = 0; s < cacheCols; s++) colBin[i][s] = Integer.MIN_VALUE;
+            colF[i] = new double[cacheCols][];
+            colEn[i] = new double[cacheCols][];
+            colNext[i] = 0;
+            colH0[i] = node.getHeight();
+            colH1[i] = node.getParent().getHeight();
+        }
+        int s = colNext[i];
+        colBin[i][s] = key;
+        colF[i][s] = f;
+        colEn[i][s] = en;
+        colNext[i] = (s + 1) % cacheCols;
+    }
 
     // internal node Nr is in [nLeaves, 2*nLeaves-2] for any topology
     private int binOf(Node node) {
@@ -38,6 +141,9 @@ public class MosseProcessLikelihood extends MosseTreeLikelihood implements RbarP
         bins = binsInput.get();
         nLeaves = tree.getLeafNodeCount();
         if (bins != null) {
+            // numEntries_l is only filled by computeLambdaMus, which runs in calculateLogP,
+            // so build the pads here or the bounds below would be set from nE = 0
+            treeModel.computePadNumEntries(dx_h);
             int m = nLeaves - 1, nE = treeModel.numEntries_l;
             if (bins.getDimension() != m)
                 throw new IllegalArgumentException("bins dimension " + bins.getDimension()
@@ -77,6 +183,7 @@ public class MosseProcessLikelihood extends MosseTreeLikelihood implements RbarP
         logP = lp - Math.log(survDenom);             // survival conditioning, as in the exact calcLogP
         if (enBar == null || enBar.length != tree.getNodeCount())
             enBar = new double[tree.getNodeCount()];
+        refreshCaches();
         computeEN(tree.getRoot());                    // fill enBar via the moment downpass
         for (double v : enBar) if (!Double.isFinite(v)) { logP = Double.NEGATIVE_INFINITY; break; }
         return logP;
@@ -106,8 +213,13 @@ public class MosseProcessLikelihood extends MosseTreeLikelihood implements RbarP
             final int nE = treeModel.numEntries_l;
             double[] F;
             if (node.isLeaf()) {
-                double start = startSubsRate_l + treeModel.padLeft_l * dx_l;
-                F = tipModel.getTipLikelihoods(getTraits(node), nE, start, dx_l).clone();
+                double[] raw = tipF[node.getNr()];
+                if (raw == null) {
+                    double start = startSubsRate_l + treeModel.padLeft_l * dx_l;
+                    raw = tipModel.getTipLikelihoods(getTraits(node), nE, start, dx_l).clone();
+                    tipF[node.getNr()] = raw;
+                }
+                F = raw.clone();
             } else {
                 ENTask left = new ENTask(node.getChild(0));
                 left.fork();
@@ -138,19 +250,31 @@ public class MosseProcessLikelihood extends MosseTreeLikelihood implements RbarP
         if (ntMax >= 8) Nt = Math.min(Nt, ntMax);
 
         if (bins != null) {
-            // delta at the child's sampled bin, read at the parent's; a tip keeps F_T
-            double[] term = F;
-            if (!node.isLeaf()) {
-                term = new double[nE];
-                term[binOf(node)] = 1.0;
+            // delta at the child's sampled bin, read at the parent's; a tip keeps F_T.
+            // The curve depends on the child bin only, so that is the cache key; meanN is
+            // cached whole because it is read at the PARENT's bin, which moves separately.
+            int key = node.isLeaf() ? -1 : binOf(node);
+            int slot = cacheSlot(node, key);
+            double[] upBin, meanN;
+            if (slot >= 0) {
+                upBin = colF[node.getNr()][slot];
+                meanN = colEn[node.getNr()][slot];
+            } else {
+                double[] term = F;
+                if (!node.isLeaf()) {
+                    term = new double[nE];
+                    term[binOf(node)] = 1.0;
+                }
+                double[][] out = FFTDiffusionModel.solveBranchFM(
+                        treeModel.drift, treeModel.diffusion, lam, mus_l[0], 0.0,
+                        node.getHeight(), node.getParent().getHeight(), xg, Nt, term, logScale);
+                upBin = out[0].clone();
+                normalise(upBin);
+                meanN = out[1];
+                cacheStore(node, key, upBin, meanN);
             }
-            double[][] out = FFTDiffusionModel.solveBranchFM(
-                    treeModel.drift, treeModel.diffusion, lam, mus_l[0], 0.0,
-                    node.getHeight(), node.getParent().getHeight(), xg, Nt, term, logScale);
-            enBar[node.getNr()] = out[1][binOf(node.getParent())] / t;
-            double[] upBin = out[0].clone();
-            normalise(upBin);
-            return upBin;
+            enBar[node.getNr()] = meanN[binOf(node.getParent())] / t;
+            return upBin; // callers only read it
         }
 
         SubstitutionModel.Result res = SubstitutionModel.solveFMeanNVarN(
