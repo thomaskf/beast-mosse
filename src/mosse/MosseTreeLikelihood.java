@@ -699,7 +699,7 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 			for (int i = 0; i < numEntries; i++)
 				vsum += vars[colStart + i];
 		}
-		if (vsum <= 0.0) return Double.NEGATIVE_INFINITY;
+		if (vsum <= 0.0) { countGuard("normZeroH"); return Double.NEGATIVE_INFINITY; }
 		double inv = 1.0 / vsum;
 		for (int col = 1; col < numPlan; col++) {
 			int colStart = col * nx;
@@ -720,7 +720,7 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 			for (int i = 0; i < numEntries; i++)
 				vsum += vars[colStart + i];
 		}
-		if (vsum <= 0.0) return Double.NEGATIVE_INFINITY;
+		if (vsum <= 0.0) { countGuard("normZeroL"); return Double.NEGATIVE_INFINITY; }
 		double inv = 1.0 / vsum;
 		for (int col = 1; col < numPlan; col++) {
 			int colStart = col * nx;
@@ -1435,10 +1435,10 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 			double denom = 0.0;
 			for (int i = 0; i < numEntries; i++) {
 				double surv = 1.0 - result[i]; // E column
-				if (surv < 1e-30) return Double.NEGATIVE_INFINITY;
+				if (surv < 1e-30) { countGuard("survUnderflow"); return Double.NEGATIVE_INFINITY; }
 				denom += rootP[i] * lambdas[i] * surv * surv;
 			}
-			if (denom <= 0.0) return Double.NEGATIVE_INFINITY;
+			if (denom <= 0.0) { countGuard("survDenom"); return Double.NEGATIVE_INFINITY; }
 			survDenom = denom;
 		}
 
@@ -1542,10 +1542,21 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 		return logP;
 	}
 	
-	// count out-of-range guard hits per reason; warnGuard logs only the first 10 of each
+	// rejection tally by reason; warnGuard prints the first guardWarnCap of each
 	private final java.util.Map<String, Integer> guardWarnCount = new java.util.HashMap<>();
+	private static final int guardWarnCap = Integer.getInteger("mosse.guardWarnCap", 10);
+	private boolean reportHooked = false;
 	private boolean warnGuard(String key) {
-		return guardWarnCount.merge(key, 1, Integer::sum) <= 10;
+		countGuard(key);
+		return guardWarnCount.get(key) <= guardWarnCap;
+	}
+	private void countGuard(String key) {
+		if (!reportHooked) {
+			reportHooked = true;
+			Runtime.getRuntime().addShutdownHook(new Thread(() -> System.err.println(
+				"mosse guard tally " + getID() + ": " + new java.util.TreeMap<>(guardWarnCount))));
+		}
+		guardWarnCount.merge(key, 1, Integer::sum);
 	}
 
 	public boolean paramsOutOfRange() {
@@ -1680,7 +1691,7 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 			// (D_tip[s][bin] = tipLikelihoods[bin] for all nucleotide states s).
 
 			double logL_flat = lastFlatLogP;
-			if (!Double.isFinite(logL_flat)) { logP = Double.NEGATIVE_INFINITY; return; }
+			if (!Double.isFinite(logL_flat)) { countGuard("flatNonFinite"); logP = Double.NEGATIVE_INFINITY; return; }
 			double logSurvDenom = Math.log(survDenom);
 
 			// sum per-site excesses over the flat term: same algebra when no clamp fires.
@@ -1688,19 +1699,20 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 			final double flatTol = 1e-4;
 			double excess = 0.0;
 			for (int i = 0; i < patterns; i++) {
-				if (!Double.isFinite(patternLogLikelihoods[i])) { logP = Double.NEGATIVE_INFINITY; return; }
+				if (!Double.isFinite(patternLogLikelihoods[i])) { countGuard("patNonFinite"); logP = Double.NEGATIVE_INFINITY; return; }
 				if (patternLogLikelihoods[i] > logL_flat + flatTol) {
+					countGuard("flatTol:pattern" + i);
 					if (warnGuard("flatTol")) System.err.println("calcLogP: pattern " + i + " exceeds flat term by "
 						+ (patternLogLikelihoods[i] - logL_flat) + " (flatTol " + flatTol + ")");
 					logP = Double.NEGATIVE_INFINITY; return;
 				}
-				if (patternLogLikelihoods[i] - logSurvDenom > 0.0) { logP = Double.NEGATIVE_INFINITY; return; }
+				if (patternLogLikelihoods[i] - logSurvDenom > 0.0) { countGuard("patExceedsSurv"); logP = Double.NEGATIVE_INFINITY; return; }
 				excess += Math.min(0.0, patternLogLikelihoods[i] - logL_flat) * data.getPatternWeight(i);
 			}
 			logP += logL_flat + excess;
 			logP -= logSurvDenom;
 
-			if (logP > 0.0) logP = Double.NEGATIVE_INFINITY;
+			if (logP > 0.0) { countGuard("logPpositive"); logP = Double.NEGATIVE_INFINITY; }
 		}
 	}
 
