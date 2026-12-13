@@ -1572,7 +1572,13 @@ public class MosseTreeLikelihood extends TreeLikelihood {
 				+ ") < grid spacing dx (" + dxTip + ")");
 			return true;
 		}
-		// the sd >= 0.2*dx diffusion floor is gone by decision; sd < dx is approximate
+		// diffusion kernel width sd = sqrt(dt*diffusion) must be >= 0.2*dx (calibrated),
+		// else the FFT convolution is sub-grid / ill-conditioned (non-reproducible logP)
+		if (Math.sqrt(treeModel.diffusion * deltaT) < 0.2 * dxTip) {
+			if (warnGuard("diffusion")) System.err.println("paramsOutOfRange: diffusion kernel sd ("
+				+ Math.sqrt(treeModel.diffusion * deltaT) + ") < 0.2 * grid spacing dx (" + (0.2 * dxTip) + ")");
+			return true;
+		}
 
 		// Check that tip substitution-rate distributions stay within the FFT grid.
 		// If subst+epsilon shifts the distribution outside [rmin, rmax], the
