@@ -13,6 +13,7 @@
         <provider classname="mosse.MosseTreeLikelihood"/>
         <provider classname="mosse.MosseTreeLikelihoodMT"/>
         <provider classname="mosse.MosseProcessLikelihood"/>
+        <provider classname="mosse.SubstAgesJointOperator"/>
         <provider classname="mosseapprox.ApproxTreeLikelihood"/>
         <provider classname="mosseapprox.MosseRbarClockModel"/>
     </service>
